@@ -36,22 +36,31 @@ The defaults are from the paper cited above.
 """
 function TikTak(quasirandom_N; keep_ratio = 0.1, θ_min = 0.1, θ_max = 0.995, θ_pow = 0.5)
     @argcheck 0 < keep_ratio ≤ 1
-    TikTak(quasirandom_N, ceil(keep_ratio * quasirandom_N), θ_min, θ_max, θ_pow)
+    return TikTak(
+        quasirandom_N,
+        ceil(Int, keep_ratio * quasirandom_N),
+        θ_min,
+        θ_max,
+        θ_pow,
+    )
 end
 
 function _weight_parameter(t::TikTak, i)
     (; initial_N, θ_min, θ_max, θ_pow) = t
-    clamp((i / initial_N)^θ_pow, θ_min, θ_max)
+    return clamp((i / initial_N)^θ_pow, θ_min, θ_max)
 end
 
 """
 $(SIGNATURES)
 
-Determine if the value of the objective is a finite or `-Inf` real number.
+Determine if the value of the objective is a finite or infinite real number (not `NaN` or
+`Bool`).
 
 Internal, a basic sanity check to catch errors early.
 """
-_acceptable_value(value) = value isa Real && (isfinite(value) || isinf(value)) # we don't want NaNs
+function _acceptable_value(value)
+    return value isa Real && !(value isa Bool) && (isfinite(value) || isinf(value))
+end
 
 """
 $(SIGNATURES)
@@ -62,9 +71,186 @@ Perform basic sanity checks.
 Internal.
 """
 function _objective_at_location(objective, location)
-        value = objective(location)
-        @argcheck _acceptable_value(value)
-        (; location, value)
+    value = objective(location)
+    @argcheck _acceptable_value(value)
+    return (; location, value)
+end
+
+# Callable worker structs subtyping `Function` so `Distributed.CachingPool` caches them
+# cleanly across remote calls without closure boxing.
+struct _Stage1Worker{F} <: Function
+    objective::F
+end
+
+function (w::_Stage1Worker)(x::Vector{Float64})
+    t0 = time()
+    wid = myid()
+    try
+        val = w.objective(x)
+        elapsed = time() - t0
+        if _acceptable_value(val)
+            return (
+                value = Float64(val),
+                ok = true,
+                error = nothing,
+                worker = wid,
+                elapsed_s = elapsed,
+            )
+        else
+            return (
+                value = Inf,
+                ok = false,
+                error = "Non-acceptable objective value: $(repr(val))",
+                worker = wid,
+                elapsed_s = elapsed,
+            )
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        elapsed = time() - t0
+        return (
+            value = Inf,
+            ok = false,
+            error = sprint(showerror, err),
+            worker = wid,
+            elapsed_s = elapsed,
+        )
+    end
+end
+
+struct _Stage2Worker{LM,MP<:MinimizationProblem} <: Function
+    local_method::LM
+    minimization_problem::MP
+end
+
+function (w::_Stage2Worker)(x::Vector{Float64})
+    t0 = time()
+    wid = myid()
+    try
+        res = local_minimization(w.local_method, w.minimization_problem, x)
+        elapsed = time() - t0
+        if res === nothing
+            return (
+                result = nothing,
+                ok = true,
+                error = nothing,
+                worker = wid,
+                elapsed_s = elapsed,
+            )
+        end
+        val = res.value
+        loc = res.location
+        if _acceptable_value(val) && all(isfinite, loc)
+            return (
+                result = res,
+                ok = true,
+                error = nothing,
+                worker = wid,
+                elapsed_s = elapsed,
+            )
+        else
+            return (
+                result = nothing,
+                ok = false,
+                error = "Non-acceptable local minimum: value=$(repr(val)), " *
+                        "finite_location=$(all(isfinite, loc))",
+                worker = wid,
+                elapsed_s = elapsed,
+            )
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        elapsed = time() - t0
+        return (
+            result = nothing,
+            ok = false,
+            error = sprint(showerror, err),
+            worker = wid,
+            elapsed_s = elapsed,
+        )
+    end
+end
+
+# Message types for distributed coordinator channels (concrete for type stability / JET).
+struct _DistStage1Ok
+    index::Int
+    value::Float64
+    ok::Bool
+    error::Union{Nothing, String}
+    worker::Int
+    elapsed_s::Float64
+end
+
+struct _DistStage2Ok
+    index::Int
+    theta::Float64
+    start_location::Vector{Float64}
+    result::Any
+    ok::Bool
+    error::Union{Nothing, String}
+    worker::Int
+    elapsed_s::Float64
+end
+
+struct _DistWorkerDied
+    index::Int
+    worker_id::Union{Nothing, Int}
+end
+
+struct _DistNoWorkers
+    index::Int
+end
+
+struct _DistFatal
+    index::Int
+    err::Any
+end
+
+function _is_worker_exited(err)::Bool
+    err isa ProcessExitedException && return true
+    if err isa RemoteException
+        return _is_worker_exited(err.captured.ex)
+    end
+    if err isa TaskFailedException
+        return _is_worker_exited(err.task.exception)
+    end
+    return false
+end
+
+function _exited_worker_id(err)::Union{Nothing, Int}
+    err isa ProcessExitedException && return err.worker_id
+    if err isa RemoteException
+        return _exited_worker_id(err.captured.ex)
+    end
+    if err isa TaskFailedException
+        return _exited_worker_id(err.task.exception)
+    end
+    return nothing
+end
+
+function _is_pool_empty_error(err)::Bool
+    return err isa ErrorException && err.msg == "No active worker available in pool"
+end
+
+function _resolve_worker_pool(worker_pool::Union{Nothing, AbstractWorkerPool})
+    pool = worker_pool === nothing ? WorkerPool(workers()) : worker_pool
+    pool_workers = workers(pool)
+    @argcheck !isempty(pool_workers) "worker_pool must contain at least one worker"
+    current_procs = Set{Int}(procs())
+    alive = Set{Int}(w for w in pool_workers if w in current_procs)
+    @argcheck !isempty(alive) "worker_pool contains no active workers"
+    return (pool, alive)
+end
+
+function _generate_sobol_locations(
+    lower_bounds::AbstractVector{<:Real},
+    upper_bounds::AbstractVector{<:Real},
+    N::Integer,
+)::Vector{Vector{Float64}}
+    N == 0 && return Vector{Vector{Float64}}()
+    s = SobolSeq(lower_bounds, upper_bounds)
+    skip(s, N)  # better uniformity
+    return collect(Iterators.take(s, N))
 end
 
 """
@@ -74,28 +260,426 @@ Evaluate and return points of an `N`-element Sobol sequence.
 
 When `use_threads`, execution is parallelized using `Threads.@spawn`.
 """
-function sobol_starting_points(minimization_problem::MinimizationProblem, N::Integer,
-                               use_threads::Bool)
+function sobol_starting_points(
+    minimization_problem::MinimizationProblem,
+    N::Integer,
+    use_threads::Bool,
+)
     (; objective, lower_bounds, upper_bounds) = minimization_problem
-    s = SobolSeq(lower_bounds, upper_bounds)
-    skip(s, N)                  # better uniformity
-    points = Iterators.take(s, N)
-    _initial(x) = _objective_at_location(objective, x)
+    locations = _generate_sobol_locations(lower_bounds, upper_bounds, N)
+    worker_fn = _Stage1Worker(objective)
+    values = Vector{Float64}(undef, length(locations))
+    pending = collect(1:length(locations))
     if use_threads
-        map(fetch, map(x -> @spawn(_initial(x)), points))
+        _run_stage1_threaded!(values, locations, 0, pending, worker_fn, nothing)
     else
-        map(_initial, points)
+        _run_stage1_serial!(values, locations, 0, pending, worker_fn, nothing)
     end
+    return [(location = locations[i], value = values[i]) for i in eachindex(locations)]
 end
 
 """
 $(SIGNATURES)
 
-Helper function to keep the `N` points with the lowest `value`.
+Helper function to keep the `N` points with the lowest `value` using a stable sort so ties
+break deterministically across runs and checkpoint resumes.
 """
 function _keep_lowest(xs, N)
     @argcheck 1 ≤ N ≤ length(xs)
-    partialsort(xs, 1:N, by = p -> p.value)
+    sorted = sort(xs; by = p -> p.value, alg = MergeSort)
+    return sorted[1:N]
+end
+
+function _blend_point(
+    s_k::AbstractVector{<:Real},
+    best_loc::AbstractVector{<:Real},
+    θ::Float64,
+    lower_bounds::AbstractVector{<:Real},
+    upper_bounds::AbstractVector{<:Real},
+)::Vector{Float64}
+    n = length(s_k)
+    x = Vector{Float64}(undef, n)
+    one_minus_θ = 1.0 - θ
+    for j in 1:n
+        val = one_minus_θ * Float64(s_k[j]) + θ * Float64(best_loc[j])
+        x[j] = clamp(val, Float64(lower_bounds[j]), Float64(upper_bounds[j]))
+    end
+    return x
+end
+
+function _stage2_ret_string(res)::Union{Nothing, String}
+    res === nothing && return nothing
+    hasproperty(res, :ret) && return string(getproperty(res, :ret))
+    return nothing
+end
+
+function _reconstruct_stage2_result(rec::_Stage2Record)
+    (rec.location === nothing || rec.value === nothing) && return nothing
+    if rec.ret !== nothing
+        return (value = rec.value, location = rec.location, ret = Symbol(rec.ret))
+    end
+    return (location = rec.location, value = rec.value)
+end
+
+function _run_stage1_serial!(
+    stage1_values::Vector{Float64},
+    locations::Vector{Vector{Float64}},
+    n_prepend::Int,
+    pending::Vector{Int},
+    worker_fn::_Stage1Worker,
+    writer::Union{Nothing, _CheckpointWriter},
+)
+    for idx in pending
+        loc = locations[idx]
+        wres = worker_fn(loc)
+        if !wres.ok && wres.error !== nothing
+            @warn "Objective evaluation failed at Stage 1 index $idx: $(wres.error)"
+        end
+        stage1_values[idx] = wres.value
+        source = idx ≤ n_prepend ? "prepend" : "sobol"
+        _write_stage1!(
+            writer,
+            idx,
+            source,
+            loc,
+            wres.value,
+            wres.ok,
+            wres.error,
+            wres.worker,
+            wres.elapsed_s,
+        )
+    end
+    return nothing
+end
+
+function _run_stage1_threaded!(
+    stage1_values::Vector{Float64},
+    locations::Vector{Vector{Float64}},
+    n_prepend::Int,
+    pending::Vector{Int},
+    worker_fn::_Stage1Worker,
+    writer::Union{Nothing, _CheckpointWriter},
+)
+    tasks = map(pending) do idx
+        loc = locations[idx]
+        source = idx ≤ n_prepend ? "prepend" : "sobol"
+        @spawn begin
+            wres = worker_fn(loc)
+            stage1_values[idx] = wres.value
+            _write_stage1!(
+                writer,
+                idx,
+                source,
+                loc,
+                wres.value,
+                wres.ok,
+                wres.error,
+                wres.worker,
+                wres.elapsed_s,
+            )
+            return (idx, wres)
+        end
+    end
+    for task in tasks
+        idx, wres = fetch(task)
+        if !wres.ok && wres.error !== nothing
+            @warn "Objective evaluation failed at Stage 1 index $idx: $(wres.error)"
+        end
+    end
+    return nothing
+end
+
+function _run_stage1_distributed!(
+    stage1_values::Vector{Float64},
+    locations::Vector{Vector{Float64}},
+    n_prepend::Int,
+    pending::Vector{Int},
+    worker_fn::_Stage1Worker,
+    pool::AbstractWorkerPool,
+    alive_workers::Set{Int},
+    writer::Union{Nothing, _CheckpointWriter},
+)
+    isempty(pending) && return nothing
+    queue = copy(pending)
+    results_ch = Channel{Union{_DistStage1Ok, _DistWorkerDied, _DistNoWorkers, _DistFatal}}(
+        Inf,
+    )
+    in_flight = 0
+
+    while !isempty(queue) || in_flight > 0
+        while !isempty(queue) && in_flight < length(alive_workers)
+            idx = popfirst!(queue)
+            loc = locations[idx]
+            in_flight += 1
+            let idx = idx, loc = loc
+                @async begin
+                    try
+                        wres = remotecall_fetch(worker_fn, pool, loc)
+                        put!(
+                            results_ch,
+                            _DistStage1Ok(
+                                idx,
+                                wres.value,
+                                wres.ok,
+                                wres.error,
+                                wres.worker,
+                                wres.elapsed_s,
+                            ),
+                        )
+                    catch err
+                        if _is_worker_exited(err)
+                            put!(results_ch, _DistWorkerDied(idx, _exited_worker_id(err)))
+                        elseif _is_pool_empty_error(err)
+                            put!(results_ch, _DistNoWorkers(idx))
+                        else
+                            put!(results_ch, _DistFatal(idx, err))
+                        end
+                    end
+                end
+            end
+        end
+
+        if in_flight == 0 && !isempty(queue)
+            error(
+                "All workers exited before Stage 1 completed " *
+                "($(length(queue)) of $(length(locations)) evaluations remaining).",
+            )
+        end
+
+        msg = take!(results_ch)
+        in_flight -= 1
+
+        if msg isa _DistStage1Ok
+            if !msg.ok && msg.error !== nothing
+                @warn "Objective evaluation failed at Stage 1 index $(msg.index) " *
+                      "on worker $(msg.worker): $(msg.error)"
+            end
+            stage1_values[msg.index] = msg.value
+            source = msg.index ≤ n_prepend ? "prepend" : "sobol"
+            _write_stage1!(
+                writer,
+                msg.index,
+                source,
+                locations[msg.index],
+                msg.value,
+                msg.ok,
+                msg.error,
+                msg.worker,
+                msg.elapsed_s,
+            )
+        elseif msg isa _DistWorkerDied
+            pushfirst!(queue, msg.index)
+            if msg.worker_id !== nothing
+                delete!(alive_workers, msg.worker_id)
+            end
+            current_procs = Set{Int}(procs())
+            filter!(w -> w in current_procs, alive_workers)
+            @warn "Worker $(something(msg.worker_id, "?")) exited during Stage 1 " *
+                  "index $(msg.index); re-queueing ($(length(alive_workers)) live " *
+                  "worker(s) remaining)."
+            if msg.worker_id !== nothing && msg.worker_id in current_procs
+                sleep(0.05)
+            end
+        elseif msg isa _DistNoWorkers
+            pushfirst!(queue, msg.index)
+            empty!(alive_workers)
+        elseif msg isa _DistFatal
+            throw(msg.err)
+        end
+    end
+    return nothing
+end
+
+function _record_stage2_result!(
+    writer::Union{Nothing, _CheckpointWriter},
+    k::Int,
+    θ::Float64,
+    x_start::Vector{Float64},
+    loc_res,
+    ok::Bool,
+    error_msg::Union{Nothing, String},
+    wid::Int,
+    elapsed_s::Float64,
+)
+    loc_vec = loc_res === nothing ? nothing : collect(Float64, loc_res.location)
+    val_flt = loc_res === nothing ? nothing : Float64(loc_res.value)
+    ret_str = _stage2_ret_string(loc_res)
+    _write_stage2!(
+        writer,
+        k,
+        θ,
+        x_start,
+        loc_vec,
+        val_flt,
+        ok,
+        ret_str,
+        error_msg,
+        wid,
+        elapsed_s,
+    )
+    return nothing
+end
+
+function _run_stage2_serial(
+    multistart_method::TikTak,
+    kept_points::Vector{NamedTuple{(:location, :value), Tuple{Vector{Float64}, Float64}}},
+    pending::Vector{Int},
+    worker_fn::_Stage2Worker,
+    lower_bounds::AbstractVector{<:Real},
+    upper_bounds::AbstractVector{<:Real},
+    best,
+    has_local_minimum::Bool,
+    writer::Union{Nothing, _CheckpointWriter},
+)
+    for k in pending
+        s_k = kept_points[k].location
+        θ = has_local_minimum ? _weight_parameter(multistart_method, k) : 0.0
+        x_start = if θ == 0.0
+            copy(s_k)
+        else
+            _blend_point(s_k, best.location, θ, lower_bounds, upper_bounds)
+        end
+        wres = worker_fn(x_start)
+        if !wres.ok && wres.error !== nothing
+            @warn "Local minimization failed at Stage 2 start $k: $(wres.error)"
+        end
+        loc_res = wres.result
+        if loc_res !== nothing && loc_res.value < Inf
+            has_local_minimum = true
+            if loc_res.value < best.value
+                best = loc_res
+            end
+        end
+        _record_stage2_result!(
+            writer,
+            k,
+            θ,
+            x_start,
+            loc_res,
+            wres.ok,
+            wres.error,
+            wres.worker,
+            wres.elapsed_s,
+        )
+    end
+    return best
+end
+
+function _run_stage2_distributed(
+    multistart_method::TikTak,
+    kept_points::Vector{NamedTuple{(:location, :value), Tuple{Vector{Float64}, Float64}}},
+    pending::Vector{Int},
+    worker_fn::_Stage2Worker,
+    lower_bounds::AbstractVector{<:Real},
+    upper_bounds::AbstractVector{<:Real},
+    best,
+    has_local_minimum::Bool,
+    pool::AbstractWorkerPool,
+    alive_workers::Set{Int},
+    writer::Union{Nothing, _CheckpointWriter},
+)
+    isempty(pending) && return best
+    queue = copy(pending)
+    results_ch = Channel{Union{_DistStage2Ok, _DistWorkerDied, _DistNoWorkers, _DistFatal}}(
+        Inf,
+    )
+    in_flight = 0
+
+    while !isempty(queue) || in_flight > 0
+        while !isempty(queue) && in_flight < length(alive_workers)
+            k = popfirst!(queue)
+            s_k = kept_points[k].location
+            θ = has_local_minimum ? _weight_parameter(multistart_method, k) : 0.0
+            x_start = if θ == 0.0
+                copy(s_k)
+            else
+                _blend_point(s_k, best.location, θ, lower_bounds, upper_bounds)
+            end
+            in_flight += 1
+            let k = k, θ = θ, x_start = x_start
+                @async begin
+                    try
+                        wres = remotecall_fetch(worker_fn, pool, x_start)
+                        put!(
+                            results_ch,
+                            _DistStage2Ok(
+                                k,
+                                θ,
+                                x_start,
+                                wres.result,
+                                wres.ok,
+                                wres.error,
+                                wres.worker,
+                                wres.elapsed_s,
+                            ),
+                        )
+                    catch err
+                        if _is_worker_exited(err)
+                            put!(results_ch, _DistWorkerDied(k, _exited_worker_id(err)))
+                        elseif _is_pool_empty_error(err)
+                            put!(results_ch, _DistNoWorkers(k))
+                        else
+                            put!(results_ch, _DistFatal(k, err))
+                        end
+                    end
+                end
+            end
+        end
+
+        if in_flight == 0 && !isempty(queue)
+            error(
+                "All workers exited before Stage 2 completed " *
+                "($(length(queue)) of $(length(kept_points)) starts remaining).",
+            )
+        end
+
+        msg = take!(results_ch)
+        in_flight -= 1
+
+        if msg isa _DistStage2Ok
+            if !msg.ok && msg.error !== nothing
+                @warn "Local minimization failed at Stage 2 start $(msg.index) " *
+                      "on worker $(msg.worker): $(msg.error)"
+            end
+            loc_res = msg.result
+            if loc_res !== nothing && loc_res.value < Inf
+                has_local_minimum = true
+                if loc_res.value < best.value
+                    best = loc_res
+                end
+            end
+            _record_stage2_result!(
+                writer,
+                msg.index,
+                msg.theta,
+                msg.start_location,
+                loc_res,
+                msg.ok,
+                msg.error,
+                msg.worker,
+                msg.elapsed_s,
+            )
+        elseif msg isa _DistWorkerDied
+            pushfirst!(queue, msg.index)
+            if msg.worker_id !== nothing
+                delete!(alive_workers, msg.worker_id)
+            end
+            current_procs = Set{Int}(procs())
+            filter!(w -> w in current_procs, alive_workers)
+            @warn "Worker $(something(msg.worker_id, "?")) exited during Stage 2 " *
+                  "start $(msg.index); re-queueing ($(length(alive_workers)) live " *
+                  "worker(s) remaining)."
+            if msg.worker_id !== nothing && msg.worker_id in current_procs
+                sleep(0.05)
+            end
+        elseif msg isa _DistNoWorkers
+            pushfirst!(queue, msg.index)
+            empty!(alive_workers)
+        elseif msg isa _DistFatal
+            throw(msg.err)
+        end
+    end
+    return best
 end
 
 """
@@ -103,31 +687,216 @@ $(SIGNATURES)
 
 Solve `minimization_problem` by using `local_method` within `multistart_method`.
 
-When `use_threads`, initial point search is parallelized using `Threads.@spawn`.
+# Keyword arguments
 
-`prepend_points` should contain a vector of initial starting points that are prepended to
-the Sobol sequence. These are useful if a guess is available for the vicinity of the
-optimum.
+- `use_distributed`: when `true`, evaluate Stage 1 points and execute Stage 2 local
+  minimizations asynchronously across `Distributed` workers (with automatic re-queueing on
+  `ProcessExitedException` while surviving workers remain). Defaults to `false`.
+
+- `use_threads`: when `true`, Stage 1 evaluations are parallelized using `Threads.@spawn`.
+  Defaults to `!use_distributed`. Setting both `use_threads = true` and
+  `use_distributed = true` throws an `ArgumentError`.
+
+- `worker_pool`: optional `Distributed.AbstractWorkerPool` (e.g. `WorkerPool` or
+  `CachingPool`) used when `use_distributed = true`. Defaults to `nothing`, which constructs
+  a `WorkerPool(workers())`. Passing a `worker_pool` with `use_distributed = false` throws
+  an `ArgumentError`.
+
+- `prepend_points`: a collection of warm-start points inside the problem bounds. They are
+  evaluated in Stage 1 alongside the Sobol sequence and ranked together with them.
+
+- `checkpoint_file`: optional path to an append-only JSONL file. Each Stage 1 and Stage 2
+  result is flushed immediately as it completes. Re-invoking with the same `checkpoint_file`
+  validates the problem bounds and configuration header, tolerates a truncated trailing line
+  after a crash, and resumes from the remaining evaluations.
 """
-function multistart_minimization(multistart_method::TikTak, local_method,
-                                 minimization_problem;
-                                 use_threads = true,
-                                 prepend_points = Vector{Vector{Float64}}())
+function multistart_minimization(
+    multistart_method::TikTak,
+    local_method,
+    minimization_problem;
+    use_distributed::Bool = false,
+    use_threads::Bool = !use_distributed,
+    worker_pool::Union{Nothing, AbstractWorkerPool} = nothing,
+    prepend_points = Vector{Vector{Float64}}(),
+    checkpoint_file::Union{Nothing, AbstractString} = nothing,
+)
+    @argcheck(
+        !(use_threads && use_distributed),
+        "Cannot enable both use_threads and use_distributed."
+    )
+    @argcheck(
+        worker_pool === nothing || use_distributed,
+        "worker_pool requires use_distributed = true."
+    )
+
     (; quasirandom_N, initial_N, θ_min, θ_max, θ_pow) = multistart_method
     (; objective, lower_bounds, upper_bounds) = minimization_problem
-    @argcheck(all(x -> all(lower_bounds .≤ x .≤ upper_bounds), prepend_points),
-              "prepend_points outside problem bounds")
-    quasirandom_points = sobol_starting_points(minimization_problem, quasirandom_N,
-                                               use_threads)
-    initial_points = _keep_lowest(quasirandom_points, initial_N)
-    all_points = vcat(map(x -> _objective_at_location(objective, x), prepend_points),
-                      initial_points)
-    function _step(visited_minimum, (i, initial_point))
-        θ = _weight_parameter(multistart_method, i)
-        x = @. (1 - θ) * initial_point.location + θ * visited_minimum.location
-        local_minimum = local_minimization(local_method, minimization_problem, x)
-        local_minimum ≡ nothing && return visited_minimum
-        local_minimum.value < visited_minimum.value ? local_minimum : visited_minimum
+    dim = length(lower_bounds)
+    @argcheck quasirandom_N ≥ 0
+    @argcheck initial_N ≥ 1
+    @argcheck(
+        quasirandom_N + length(prepend_points) ≥ 1,
+        "Need at least one starting point."
+    )
+    @argcheck(
+        all(
+            x -> length(x) == dim && all(lower_bounds .≤ x .≤ upper_bounds),
+            prepend_points,
+        ),
+        "prepend_points outside problem bounds"
+    )
+
+    lb_vec = collect(Float64, lower_bounds)
+    ub_vec = collect(Float64, upper_bounds)
+    prepend_vecs = [collect(Float64, x) for x in prepend_points]
+    sobol_vecs = _generate_sobol_locations(lower_bounds, upper_bounds, quasirandom_N)
+    n_prepend = length(prepend_vecs)
+    locations = vcat(prepend_vecs, sobol_vecs)
+    total_stage1 = length(locations)
+
+    pool = nothing
+    alive_workers = Set{Int}()
+    if use_distributed
+        pool, alive_workers = _resolve_worker_pool(worker_pool)
     end
-    foldl(_step, enumerate(Iterators.drop(all_points, 1)); init = first(all_points))
+
+    writer, ckpt_state = _open_or_resume_checkpoint(
+        checkpoint_file,
+        lb_vec,
+        ub_vec,
+        quasirandom_N,
+        initial_N,
+        θ_min,
+        θ_max,
+        θ_pow,
+        prepend_vecs,
+        locations,
+    )
+
+    try
+        # --- Stage 1: evaluate prepend_points and Sobol points together ---
+        stage1_values = fill(Inf, total_stage1)
+        pending_stage1 = Int[]
+        for idx in 1:total_stage1
+            rec = get(ckpt_state.stage1, idx, nothing)
+            if rec !== nothing
+                stage1_values[idx] = rec.value
+            else
+                push!(pending_stage1, idx)
+            end
+        end
+
+        stage1_worker = _Stage1Worker(objective)
+        if !isempty(pending_stage1)
+            if use_distributed
+                _run_stage1_distributed!(
+                    stage1_values,
+                    locations,
+                    n_prepend,
+                    pending_stage1,
+                    stage1_worker,
+                    pool::AbstractWorkerPool,
+                    alive_workers,
+                    writer,
+                )
+            elseif use_threads
+                _run_stage1_threaded!(
+                    stage1_values,
+                    locations,
+                    n_prepend,
+                    pending_stage1,
+                    stage1_worker,
+                    writer,
+                )
+            else
+                _run_stage1_serial!(
+                    stage1_values,
+                    locations,
+                    n_prepend,
+                    pending_stage1,
+                    stage1_worker,
+                    writer,
+                )
+            end
+        end
+
+        stage1_points = [
+            (location = locations[i], value = stage1_values[i]) for i in 1:total_stage1
+        ]
+        # Filter out Inf / failed Stage 1 draws before Stage 2.
+        valid_stage1 = filter(p -> p.value < Inf, stage1_points)
+        if isempty(valid_stage1)
+            @warn "All Stage 1 objective evaluations returned Inf or failed; " *
+                  "skipping Stage 2."
+            return first(stage1_points)
+        end
+
+        keep_count = min(initial_N, length(valid_stage1))
+        @argcheck(
+            all(k -> 1 ≤ k ≤ keep_count, keys(ckpt_state.stage2_by_index)),
+            "Checkpoint contains Stage 2 index exceeding valid Stage 1 count."
+        )
+        kept_points = _keep_lowest(valid_stage1, keep_count)
+
+        # --- Stage 2: local minimizations ---
+        best = first(kept_points)
+        has_local_minimum = false
+        for rec in ckpt_state.stage2
+            reconstructed = _reconstruct_stage2_result(rec)
+            if reconstructed !== nothing && reconstructed.value < Inf
+                has_local_minimum = true
+                if reconstructed.value < best.value
+                    best = reconstructed
+                end
+            end
+        end
+
+        pending_stage2 = [
+            k for k in 1:keep_count if !haskey(ckpt_state.stage2_by_index, k)
+        ]
+        stage2_worker = _Stage2Worker(local_method, minimization_problem)
+
+        if !isempty(pending_stage2)
+            if use_distributed
+                # Refresh active workers in case any exited during Stage 1.
+                current_procs = Set{Int}(procs())
+                filter!(w -> w in current_procs, alive_workers)
+                if isempty(alive_workers)
+                    error(
+                        "All workers exited before Stage 2 started " *
+                        "($(length(pending_stage2)) starts remaining).",
+                    )
+                end
+                best = _run_stage2_distributed(
+                    multistart_method,
+                    kept_points,
+                    pending_stage2,
+                    stage2_worker,
+                    lower_bounds,
+                    upper_bounds,
+                    best,
+                    has_local_minimum,
+                    pool::AbstractWorkerPool,
+                    alive_workers,
+                    writer,
+                )
+            else
+                best = _run_stage2_serial(
+                    multistart_method,
+                    kept_points,
+                    pending_stage2,
+                    stage2_worker,
+                    lower_bounds,
+                    upper_bounds,
+                    best,
+                    has_local_minimum,
+                    writer,
+                )
+            end
+        end
+
+        return best
+    finally
+        _close_checkpoint!(writer)
+    end
 end
