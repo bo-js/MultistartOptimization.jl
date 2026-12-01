@@ -369,16 +369,11 @@ end
 
 struct _CheckpointState
     stage1::Dict{Int, _Stage1Record}
-    stage2::Vector{_Stage2Record}
-    stage2_by_index::Dict{Int, _Stage2Record}
+    stage2::Dict{Int, _Stage2Record}
 end
 
 function _CheckpointState()
-    return _CheckpointState(
-        Dict{Int, _Stage1Record}(),
-        _Stage2Record[],
-        Dict{Int, _Stage2Record}(),
-    )
+    return _CheckpointState(Dict{Int, _Stage1Record}(), Dict{Int, _Stage2Record}())
 end
 
 struct _CheckpointWriter
@@ -553,7 +548,9 @@ end
 
 function _close_checkpoint!(writer::Union{Nothing, _CheckpointWriter})
     writer === nothing && return nothing
-    close(writer.io)
+    lock(writer.lock) do
+        isopen(writer.io) && close(writer.io)
+    end
     return nothing
 end
 
@@ -711,8 +708,7 @@ function _decode_record!(
             worker,
             elapsed_s,
         )
-        push!(state.stage2, rec)
-        state.stage2_by_index[idx] = rec
+        state.stage2[idx] = rec
     else
         throw(ArgumentError("Unknown checkpoint record type \"$rec_type\""))
     end
@@ -823,13 +819,9 @@ function _open_or_resume_checkpoint(
         is_last = (lineno == n_lines)
         if isempty(strip(line_str))
             if is_last
-                # Truncate trailing whitespace-only fragment if missing newline.
-                if !has_nl
-                    truncated_tail = true
-                else
-                    valid_end = line_end
-                    needs_newline = false
-                end
+                # Strip any trailing blank line (with or without newline) so appending
+                # never leaves an interior blank line in the JSONL file.
+                truncated_tail = true
                 continue
             end
             throw(
@@ -838,19 +830,15 @@ function _open_or_resume_checkpoint(
                 ),
             )
         end
-        try
-            parsed = _json_parse(line_str)
-            parsed isa Dict{String, Any} ||
-                throw(ArgumentError("Checkpoint record must be a JSON object"))
-            _decode_record!(state, parsed, locations, dim, initial_N)
-            valid_end = line_end
-            needs_newline = !has_nl
+        parsed = try
+            _json_parse(line_str)
         catch err
             if is_last
                 msg = sprint(showerror, err)
                 @warn "Ignoring truncated trailing line $lineno in checkpoint file " *
                       "$path: $msg"
                 truncated_tail = true
+                continue
             else
                 throw(
                     ArgumentError(
@@ -860,6 +848,41 @@ function _open_or_resume_checkpoint(
                 )
             end
         end
+        if !(parsed isa Dict{String, Any})
+            if is_last && !has_nl
+                @warn "Ignoring truncated trailing line $lineno in checkpoint file " *
+                      "$path: Checkpoint record must be a JSON object"
+                truncated_tail = true
+                continue
+            end
+            throw(
+                ArgumentError(
+                    "Corrupted checkpoint record at line $lineno in $path: " *
+                    "Checkpoint record must be a JSON object",
+                ),
+            )
+        end
+        try
+            _decode_record!(state, parsed, locations, dim, initial_N)
+        catch err
+            throw(
+                ArgumentError(
+                    "Corrupted checkpoint record at line $lineno in $path: " *
+                    sprint(showerror, err),
+                ),
+            )
+        end
+        valid_end = line_end
+        needs_newline = !has_nl
+    end
+
+    if !isempty(state.stage2) && length(state.stage1) < length(locations)
+        throw(
+            ArgumentError(
+                "Checkpoint $path contains Stage 2 records while Stage 1 is incomplete " *
+                "($(length(state.stage1)) of $(length(locations)) completed).",
+            ),
+        )
     end
 
     if truncated_tail

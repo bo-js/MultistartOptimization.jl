@@ -44,6 +44,12 @@ using NLopt: NLopt
         use_threads = false,
         prepend_points = [[2.0, 0.0]],
     )
+    # Invalid TikTak constructor arguments rejected.
+    @test_throws ArgumentError TikTak(-5)
+    @test_throws ArgumentError TikTak(10; θ_min = 0.9, θ_max = 0.1)
+    @test_throws ArgumentError TikTak(10; θ_min = -0.1)
+    @test_throws ArgumentError TikTak(10; θ_max = 1.5)
+    @test_throws ArgumentError TikTak(10; θ_pow = 0.0)
     # Degenerate TikTak with 0 Sobol points and 0 prepend_points.
     @test_throws ArgumentError multistart_minimization(
         TikTak(0, 1, 0.1, 0.995, 0.5),
@@ -102,8 +108,26 @@ end
     @test r_vec.location ≈ fill(0.25, 3) atol = 1e-5
     @test r_vec.value ≈ 0 atol = 1e-10
 
-    # Invalid initial_step type rejected.
-    @test_throws ArgumentError NLopt_local_method(NLopt.LN_BOBYQA; initial_step = "bad")
+    # Negative initial_step and LN_NELDERMEAD support.
+    lm_nm = NLopt_local_method(NLopt.LN_NELDERMEAD; initial_step = -0.2, ftol_rel = 1e-8)
+    r_nm = multistart_minimization(MM, lm_nm, P; use_threads = false)
+    @test r_nm.location ≈ fill(0.25, 3) atol = 1e-3
+    @test r_nm.value ≈ 0 atol = 1e-6
+
+    # Invalid initial_step and ftol_rel values rejected (preventing NLopt C faults).
+    for bad_step in ("bad", true, [true, true, true], 0.0, [0.1, 0.0, 0.1], NaN,
+                     [0.1, NaN, 0.1], Inf, Float64[])
+        @test_throws ArgumentError NLopt_local_method(
+            NLopt.LN_BOBYQA;
+            initial_step = bad_step,
+        )
+    end
+    for bad_ftol in (-1.0, NaN, Inf, true)
+        @test_throws ArgumentError NLopt_local_method(
+            NLopt.LN_BOBYQA;
+            ftol_rel = bad_ftol,
+        )
+    end
 end
 
 @testset "Warm-start prepend_points ranked jointly in Stage 1" begin
@@ -217,6 +241,13 @@ end
     @test length(starts_seen) == n_finite
     # Every start launched must have finite objective value.
     @test all(x -> isfinite(sparse_obj(x)), starts_seen)
+    # Weight schedule ramps across actual keep_count = n_finite (< initial_N = 20), so the
+    # last start blends with theta == θ_max toward best = [0.0, 0.0].
+    kept_finite = MultistartOptimization._keep_lowest(
+        filter(p -> p.value < Inf, s1),
+        n_finite,
+    )
+    @test starts_seen[end] ≈ (1 - MM.θ_max) .* kept_finite[end].location
 
     # All Stage 1 points Inf -> graceful fallback with warning, 0 local calls.
     P_all_inf = MinimizationProblem(_ -> Inf, [-1.0, -1.0], [1.0, 1.0])
@@ -253,8 +284,9 @@ end
     @test r.location ≈ [0.5, 0.5] atol = 1e-4
     @test r.value ≈ 0 atol = 1e-8
 
-    # Local solver throws, returns NaN value, returns NaN location with tiny value, and
-    # returns Inf value — none may crash or corrupt `best`.
+    # Local solver throws, returns NaN value, returns NaN location with tiny value,
+    # returns wrong-dimension location, and returns Inf value — none may crash or corrupt
+    # `best`.
     P_clean = MinimizationProblem(x -> sum(abs2, x), [-1.0, -1.0], [1.0, 1.0])
     step = Ref(0)
     function flaky_local(prob, x)
@@ -266,6 +298,8 @@ end
         elseif step[] == 3
             return (location = [NaN, 0.0], value = -1e9)
         elseif step[] == 4
+            return (location = [0.0], value = -1e9)
+        elseif step[] == 5
             return (location = [0.0, 0.0], value = Inf)
         else
             return (location = [0.0, 0.0], value = 0.0)
@@ -275,8 +309,9 @@ end
         (:warn, r"solver exploded"),
         (:warn, r"Non-acceptable local minimum"),
         (:warn, r"Non-acceptable local minimum"),
+        (:warn, r"Non-acceptable local minimum"),
         multistart_minimization(
-            TikTak(25; keep_ratio = 0.2),  # initial_N = 5
+            TikTak(30; keep_ratio = 0.2),  # initial_N = 6
             flaky_local,
             P_clean;
             use_threads = false,

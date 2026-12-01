@@ -35,7 +35,10 @@ This implements the *multistart* part, can be called with arbitrary local method
 The defaults are from the paper cited above.
 """
 function TikTak(quasirandom_N; keep_ratio = 0.1, θ_min = 0.1, θ_max = 0.995, θ_pow = 0.5)
+    @argcheck quasirandom_N ≥ 0
     @argcheck 0 < keep_ratio ≤ 1
+    @argcheck 0 ≤ θ_min ≤ θ_max ≤ 1
+    @argcheck θ_pow > 0
     return TikTak(
         quasirandom_N,
         ceil(Int, keep_ratio * quasirandom_N),
@@ -45,9 +48,9 @@ function TikTak(quasirandom_N; keep_ratio = 0.1, θ_min = 0.1, θ_max = 0.995, �
     )
 end
 
-function _weight_parameter(t::TikTak, i)
-    (; initial_N, θ_min, θ_max, θ_pow) = t
-    return clamp((i / initial_N)^θ_pow, θ_min, θ_max)
+function _weight_parameter(t::TikTak, i, n_starts::Int = t.initial_N)
+    (; θ_min, θ_max, θ_pow) = t
+    return clamp((i / n_starts)^θ_pow, θ_min, θ_max)
 end
 
 """
@@ -140,7 +143,10 @@ function (w::_Stage2Worker)(x::Vector{Float64})
         end
         val = res.value
         loc = res.location
-        if _acceptable_value(val) && all(isfinite, loc)
+        expected_dim = length(w.minimization_problem.lower_bounds)
+        valid_loc =
+            loc isa AbstractVector && length(loc) == expected_dim && all(isfinite, loc)
+        if _acceptable_value(val) && valid_loc
             return (
                 result = res,
                 ok = true,
@@ -153,7 +159,7 @@ function (w::_Stage2Worker)(x::Vector{Float64})
                 result = nothing,
                 ok = false,
                 error = "Non-acceptable local minimum: value=$(repr(val)), " *
-                        "finite_location=$(all(isfinite, loc))",
+                        "valid_location=$valid_loc",
                 worker = wid,
                 elapsed_s = elapsed,
             )
@@ -211,6 +217,9 @@ function _is_worker_exited(err)::Bool
     if err isa RemoteException
         return _is_worker_exited(err.captured.ex)
     end
+    if err isa CapturedException
+        return _is_worker_exited(err.ex)
+    end
     if err isa TaskFailedException
         return _is_worker_exited(err.task.exception)
     end
@@ -222,8 +231,23 @@ function _exited_worker_id(err)::Union{Nothing, Int}
     if err isa RemoteException
         return _exited_worker_id(err.captured.ex)
     end
+    if err isa CapturedException
+        return _exited_worker_id(err.ex)
+    end
     if err isa TaskFailedException
         return _exited_worker_id(err.task.exception)
+    end
+    return nothing
+end
+
+function _wait_worker_deregistered(
+    wid::Int;
+    timeout_s::Float64 = 5.0,
+    poll_s::Float64 = 0.02,
+)
+    deadline = time() + timeout_s
+    while wid in procs() && time() < deadline
+        sleep(poll_s)
     end
     return nothing
 end
@@ -380,10 +404,22 @@ function _run_stage1_threaded!(
             return (idx, wres)
         end
     end
-    for task in tasks
-        idx, wres = fetch(task)
-        if !wres.ok && wres.error !== nothing
-            @warn "Objective evaluation failed at Stage 1 index $idx: $(wres.error)"
+    try
+        for task in tasks
+            idx, wres = fetch(task)
+            if !wres.ok && wres.error !== nothing
+                @warn "Objective evaluation failed at Stage 1 index $idx: $(wres.error)"
+            end
+        end
+    finally
+        for task in tasks
+            istaskdone(task) && continue
+            try
+                wait(task)
+            catch
+                # Drain sibling tasks before returning so checkpoint IO is never closed
+                # while a task is still writing.
+            end
         end
     end
     return nothing
@@ -477,8 +513,11 @@ function _run_stage1_distributed!(
             @warn "Worker $(something(msg.worker_id, "?")) exited during Stage 1 " *
                   "index $(msg.index); re-queueing ($(length(alive_workers)) live " *
                   "worker(s) remaining)."
-            if msg.worker_id !== nothing && msg.worker_id in current_procs
-                sleep(0.05)
+            if !isempty(alive_workers) && msg.worker_id !== nothing &&
+               msg.worker_id in current_procs
+                _wait_worker_deregistered(msg.worker_id)
+                refreshed_procs = Set{Int}(procs())
+                filter!(w -> w in refreshed_procs, alive_workers)
             end
         elseif msg isa _DistNoWorkers
             pushfirst!(queue, msg.index)
@@ -531,9 +570,10 @@ function _run_stage2_serial(
     has_local_minimum::Bool,
     writer::Union{Nothing, _CheckpointWriter},
 )
+    n_starts = length(kept_points)
     for k in pending
         s_k = kept_points[k].location
-        θ = has_local_minimum ? _weight_parameter(multistart_method, k) : 0.0
+        θ = has_local_minimum ? _weight_parameter(multistart_method, k, n_starts) : 0.0
         x_start = if θ == 0.0
             copy(s_k)
         else
@@ -565,7 +605,7 @@ function _run_stage2_serial(
     return best
 end
 
-function _run_stage2_distributed(
+function _run_stage2_distributed!(
     multistart_method::TikTak,
     kept_points::Vector{NamedTuple{(:location, :value), Tuple{Vector{Float64}, Float64}}},
     pending::Vector{Int},
@@ -579,6 +619,7 @@ function _run_stage2_distributed(
     writer::Union{Nothing, _CheckpointWriter},
 )
     isempty(pending) && return best
+    n_starts = length(kept_points)
     queue = copy(pending)
     results_ch = Channel{Union{_DistStage2Ok, _DistWorkerDied, _DistNoWorkers, _DistFatal}}(
         Inf,
@@ -589,7 +630,7 @@ function _run_stage2_distributed(
         while !isempty(queue) && in_flight < length(alive_workers)
             k = popfirst!(queue)
             s_k = kept_points[k].location
-            θ = has_local_minimum ? _weight_parameter(multistart_method, k) : 0.0
+            θ = has_local_minimum ? _weight_parameter(multistart_method, k, n_starts) : 0.0
             x_start = if θ == 0.0
                 copy(s_k)
             else
@@ -669,8 +710,11 @@ function _run_stage2_distributed(
             @warn "Worker $(something(msg.worker_id, "?")) exited during Stage 2 " *
                   "start $(msg.index); re-queueing ($(length(alive_workers)) live " *
                   "worker(s) remaining)."
-            if msg.worker_id !== nothing && msg.worker_id in current_procs
-                sleep(0.05)
+            if !isempty(alive_workers) && msg.worker_id !== nothing &&
+               msg.worker_id in current_procs
+                _wait_worker_deregistered(msg.worker_id)
+                refreshed_procs = Set{Int}(procs())
+                filter!(w -> w in refreshed_procs, alive_workers)
             end
         elseif msg isa _DistNoWorkers
             pushfirst!(queue, msg.index)
@@ -826,6 +870,10 @@ function multistart_minimization(
         # Filter out Inf / failed Stage 1 draws before Stage 2.
         valid_stage1 = filter(p -> p.value < Inf, stage1_points)
         if isempty(valid_stage1)
+            @argcheck(
+                isempty(ckpt_state.stage2),
+                "Checkpoint contains Stage 2 records despite no valid Stage 1 points."
+            )
             @warn "All Stage 1 objective evaluations returned Inf or failed; " *
                   "skipping Stage 2."
             return first(stage1_points)
@@ -833,7 +881,7 @@ function multistart_minimization(
 
         keep_count = min(initial_N, length(valid_stage1))
         @argcheck(
-            all(k -> 1 ≤ k ≤ keep_count, keys(ckpt_state.stage2_by_index)),
+            all(k -> 1 ≤ k ≤ keep_count, keys(ckpt_state.stage2)),
             "Checkpoint contains Stage 2 index exceeding valid Stage 1 count."
         )
         kept_points = _keep_lowest(valid_stage1, keep_count)
@@ -841,8 +889,8 @@ function multistart_minimization(
         # --- Stage 2: local minimizations ---
         best = first(kept_points)
         has_local_minimum = false
-        for rec in ckpt_state.stage2
-            reconstructed = _reconstruct_stage2_result(rec)
+        for k in sort!(collect(keys(ckpt_state.stage2)))
+            reconstructed = _reconstruct_stage2_result(ckpt_state.stage2[k])
             if reconstructed !== nothing && reconstructed.value < Inf
                 has_local_minimum = true
                 if reconstructed.value < best.value
@@ -852,7 +900,7 @@ function multistart_minimization(
         end
 
         pending_stage2 = [
-            k for k in 1:keep_count if !haskey(ckpt_state.stage2_by_index, k)
+            k for k in 1:keep_count if !haskey(ckpt_state.stage2, k)
         ]
         stage2_worker = _Stage2Worker(local_method, minimization_problem)
 
@@ -867,7 +915,7 @@ function multistart_minimization(
                         "($(length(pending_stage2)) starts remaining).",
                     )
                 end
-                best = _run_stage2_distributed(
+                best = _run_stage2_distributed!(
                     multistart_method,
                     kept_points,
                     pending_stage2,

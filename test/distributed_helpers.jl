@@ -60,3 +60,20 @@ function (f::_SoloDyingObj)(x)
     n > f.kill_after && exit(1)
     return sum(abs2, x)
 end
+
+struct _DelayedCrashS2Local
+    victim_pid::Int
+    kill_after::Int
+    counter_file::String
+end
+
+function (lm::_DelayedCrashS2Local)(prob, x)
+    if myid() == lm.victim_pid
+        n = isfile(lm.counter_file) ? parse(Int, read(lm.counter_file, String)) : 0
+        n += 1
+        write(lm.counter_file, string(n))
+        n > lm.kill_after && exit(1)
+    end
+    sleep(0.05)
+    return local_minimization(NLopt_local_method(NLopt.LN_BOBYQA), prob, x)
+end

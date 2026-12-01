@@ -300,5 +300,118 @@ end
         thr_recs = [_jparse(l) for l in thr_lines]
         s1_indices = sort([r["index"] for r in thr_recs if r["type"] == "stage1"])
         @test s1_indices == collect(1:30)
+
+        # 9. Trailing blank line with newline is stripped so repeated resumes succeed.
+        ckpt_blank = joinpath(tmpdir, "trailing_blank.jsonl")
+        open(ckpt_blank, "w") do io
+            println(io, lines[1])
+            println(io, lines[2])
+            println(io, "")
+        end
+        r_blank1 = @test_logs (:warn, r"boom") multistart_minimization(
+            MM,
+            LM,
+            P;
+            use_threads = false,
+            prepend_points = [ws, err_pt],
+            checkpoint_file = ckpt_blank,
+        )
+        @test r_blank1.value ≈ 0 atol = 1e-10
+        r_blank2 = multistart_minimization(
+            MM,
+            LM,
+            P;
+            use_threads = false,
+            prepend_points = [ws, err_pt],
+            checkpoint_file = ckpt_blank,
+        )
+        @test r_blank2.value == r_blank1.value
+        @test length(readlines(ckpt_blank)) == 16
+
+        # 10. Semantically corrupted complete JSON line at EOF throws ArgumentError
+        # instead of being silently treated as a truncated trailing line.
+        ckpt_bad_eof = joinpath(tmpdir, "bad_eof.jsonl")
+        open(ckpt_bad_eof, "w") do io
+            println(io, lines[1])
+            println(io, lines[2])
+            println(
+                io,
+                "{\"type\":\"stage1\",\"index\":999,\"source\":\"sobol\"," *
+                "\"location\":[0.0,0.0],\"value\":0.0,\"ok\":true}",
+            )
+        end
+        @test_throws ArgumentError multistart_minimization(
+            MM,
+            LM,
+            P;
+            use_threads = false,
+            prepend_points = [ws, err_pt],
+            checkpoint_file = ckpt_bad_eof,
+        )
+
+        # 11. Duplicate Stage 2 records: latest record wins without leaking stale value.
+        ckpt_dup = joinpath(tmpdir, "dup_s2.jsonl")
+        open(ckpt_dup, "w") do io
+            for line in lines[1:13]  # header + all 12 stage1
+                println(io, line)
+            end
+            println(
+                io,
+                "{\"type\":\"stage2\",\"index\":1,\"theta\":0.0," *
+                "\"start_location\":[0.0,0.0],\"location\":[0.0,0.0]," *
+                "\"value\":-100.0,\"ok\":true}",
+            )
+            println(
+                io,
+                "{\"type\":\"stage2\",\"index\":1,\"theta\":0.0," *
+                "\"start_location\":[0.0,0.0],\"location\":[0.5,0.5]," *
+                "\"value\":5.0,\"ok\":true}",
+            )
+        end
+        r_dup = multistart_minimization(
+            MM,
+            (prob, x) -> (location = [0.2, 0.2], value = 0.08),
+            P_s2_only;
+            use_threads = false,
+            prepend_points = [ws, err_pt],
+            checkpoint_file = ckpt_dup,
+        )
+        @test r_dup.value == 0.08
+
+        # 12. Stage 2 record present while Stage 1 is incomplete throws ArgumentError.
+        ckpt_inconsistent = joinpath(tmpdir, "inconsistent.jsonl")
+        open(ckpt_inconsistent, "w") do io
+            println(io, lines[1])
+            println(io, lines[2])
+            println(io, lines[14])  # stage2 before stage1 finished
+        end
+        @test_throws ArgumentError multistart_minimization(
+            MM,
+            LM,
+            P;
+            use_threads = false,
+            prepend_points = [ws, err_pt],
+            checkpoint_file = ckpt_inconsistent,
+        )
+
+        # 13. CRLF (Windows) line endings + truncated tail resumes cleanly.
+        ckpt_crlf = joinpath(tmpdir, "crlf.jsonl")
+        open(ckpt_crlf, "w") do io
+            write(io, lines[1], "\r\n", lines[2], "\r\n", "{\"type\":\"stage1\",\"ind")
+        end
+        r_crlf = @test_logs(
+            (:warn, r"Ignoring truncated trailing line"),
+            match_mode = :any,
+            multistart_minimization(
+                MM,
+                LM,
+                P;
+                use_threads = false,
+                prepend_points = [ws, err_pt],
+                checkpoint_file = ckpt_crlf,
+            ),
+        )
+        @test r_crlf.value ≈ 0 atol = 1e-10
+        @test length(readlines(ckpt_crlf)) == 16
     end
 end

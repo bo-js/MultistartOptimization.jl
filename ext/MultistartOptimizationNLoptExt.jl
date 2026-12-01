@@ -49,9 +49,17 @@ function NLopt_local_method(
     ret_success = NLopt_ret_success,
 )
     @argcheck(
-        initial_step === nothing || initial_step isa Real ||
-        initial_step isa AbstractVector{<:Real},
-        "initial_step must be nothing, a Real, or an AbstractVector{<:Real}"
+        ftol_rel isa Real && !(ftol_rel isa Bool) && isfinite(ftol_rel) && ftol_rel ≥ 0,
+        "ftol_rel must be a finite non-negative real number"
+    )
+    @argcheck(
+        initial_step === nothing ||
+        (initial_step isa Real && !(initial_step isa Bool) && isfinite(initial_step) &&
+         initial_step != 0) ||
+        (initial_step isa AbstractVector{<:Real} && !isempty(initial_step) &&
+         all(x -> !(x isa Bool) && isfinite(x) && x != 0, initial_step)),
+        "initial_step must be nothing, a finite non-zero Real, or a non-empty " *
+        "AbstractVector of finite non-zero Reals"
     )
     return NLoptLocalMethod(;
         algorithm,
