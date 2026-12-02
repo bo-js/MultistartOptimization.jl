@@ -77,3 +77,16 @@ function (lm::_DelayedCrashS2Local)(prob, x)
     sleep(0.05)
     return local_minimization(NLopt_local_method(NLopt.LN_BOBYQA), prob, x)
 end
+
+function _dist_slow_sphere(x)
+    sleep(0.05)
+    return sum(abs2, x .- 0.1)
+end
+
+struct _DistCallableSphere
+    center::Vector{Float64}
+end
+
+function (f::_DistCallableSphere)(x)
+    return sum(abs2, x .- f.center)
+end

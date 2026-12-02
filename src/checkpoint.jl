@@ -833,7 +833,7 @@ function _open_or_resume_checkpoint(
         parsed = try
             _json_parse(line_str)
         catch err
-            if is_last
+            if is_last && !has_nl
                 msg = sprint(showerror, err)
                 @warn "Ignoring truncated trailing line $lineno in checkpoint file " *
                       "$path: $msg"

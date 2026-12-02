@@ -23,11 +23,14 @@ This implements the *multistart* part, can be called with arbitrary local method
 # Arguments
 
 - `quasirandom_N`: the number of quasirandom points for the first pass (using a Sobol
-  sequence).
+  sequence). `TikTak(0)` is a prepend-only mode: it requires non-empty `prepend_points`
+  in [`multistart_minimization`](@ref) and runs a local search from every one of them.
 
 # Keyword arguments
 
-- `keep_ratio`: the fraction of best quasirandom points which are kept
+- `keep_ratio`: the fraction of best quasirandom points which are kept. The number kept is
+  `ceil(Int, keep_ratio * quasirandom_N)`, ranked jointly over Sobol and prepend points
+  (ignored when `quasirandom_N == 0`).
 
 - `θ_min` and `θ_max` clamp the weight parameter, `θ_pow` determines the power it is raised
   to.
@@ -63,20 +66,6 @@ Internal, a basic sanity check to catch errors early.
 """
 function _acceptable_value(value)
     return value isa Real && !(value isa Bool) && (isfinite(value) || isinf(value))
-end
-
-"""
-$(SIGNATURES)
-
-Evaluate `objective` at `location`, returning `location` and `value` in a `NamedTuple`.
-Perform basic sanity checks.
-
-Internal.
-"""
-function _objective_at_location(objective, location)
-    value = objective(location)
-    @argcheck _acceptable_value(value)
-    return (; location, value)
 end
 
 # Callable worker structs subtyping `Function` so `Distributed.CachingPool` caches them
@@ -207,23 +196,15 @@ struct _DistNoWorkers
     index::Int
 end
 
+struct _DistTransportError
+    index::Int
+    err::Any
+    dispatch_epoch::Int
+end
+
 struct _DistFatal
     index::Int
     err::Any
-end
-
-function _is_worker_exited(err)::Bool
-    err isa ProcessExitedException && return true
-    if err isa RemoteException
-        return _is_worker_exited(err.captured.ex)
-    end
-    if err isa CapturedException
-        return _is_worker_exited(err.ex)
-    end
-    if err isa TaskFailedException
-        return _is_worker_exited(err.task.exception)
-    end
-    return false
 end
 
 function _exited_worker_id(err)::Union{Nothing, Int}
@@ -240,6 +221,8 @@ function _exited_worker_id(err)::Union{Nothing, Int}
     return nothing
 end
 
+_is_worker_exited(err)::Bool = _exited_worker_id(err) !== nothing
+
 function _wait_worker_deregistered(
     wid::Int;
     timeout_s::Float64 = 5.0,
@@ -252,18 +235,112 @@ function _wait_worker_deregistered(
     return nothing
 end
 
+function _wait_any_worker_deregistered(
+    alive_workers::Set{Int};
+    timeout_s::Float64 = 5.0,
+    poll_s::Float64 = 0.02,
+)::Set{Int}
+    current_procs = Set{Int}(procs())
+    dead = setdiff(alive_workers, current_procs)
+    deadline = time() + timeout_s
+    while isempty(dead) && !isempty(alive_workers) && time() < deadline
+        sleep(poll_s)
+        current_procs = Set{Int}(procs())
+        dead = setdiff(alive_workers, current_procs)
+    end
+    return dead
+end
+
 function _is_pool_empty_error(err)::Bool
     return err isa ErrorException && err.msg == "No active worker available in pool"
 end
 
+function _is_local_transport_error(err)::Bool
+    (err isa Base.IOError || err isa EOFError) && return true
+    if err isa TaskFailedException
+        return _is_local_transport_error(err.task.exception)
+    end
+    return false
+end
+
+function _classify_remote_error(index::Int, err, dispatch_epoch::Int)
+    if _is_worker_exited(err)
+        return _DistWorkerDied(index, _exited_worker_id(err))
+    elseif _is_pool_empty_error(err)
+        return _DistNoWorkers(index)
+    elseif _is_local_transport_error(err)
+        return _DistTransportError(index, err, dispatch_epoch)
+    else
+        return _DistFatal(index, err)
+    end
+end
+
+function _handle_worker_died!(
+    queue::Vector{Int},
+    alive_workers::Set{Int},
+    msg::_DistWorkerDied,
+    stage_label::AbstractString,
+    item_label::AbstractString,
+)
+    pushfirst!(queue, msg.index)
+    if msg.worker_id !== nothing
+        delete!(alive_workers, msg.worker_id)
+    end
+    current_procs = Set{Int}(procs())
+    filter!(w -> w in current_procs, alive_workers)
+    @warn "Worker $(something(msg.worker_id, "?")) exited during $stage_label " *
+          "$item_label $(msg.index); re-queueing ($(length(alive_workers)) live " *
+          "worker(s) remaining)."
+    if !isempty(alive_workers) && msg.worker_id !== nothing &&
+       msg.worker_id in current_procs
+        _wait_worker_deregistered(msg.worker_id)
+        refreshed_procs = Set{Int}(procs())
+        filter!(w -> w in refreshed_procs, alive_workers)
+    end
+    return nothing
+end
+
+function _handle_transport_error!(
+    queue::Vector{Int},
+    alive_workers::Set{Int},
+    msg::_DistTransportError,
+    death_epoch::Int,
+    stage_label::AbstractString,
+    item_label::AbstractString;
+    timeout_s::Float64 = 5.0,
+    poll_s::Float64 = 0.02,
+)::Int
+    if msg.dispatch_epoch < death_epoch
+        pushfirst!(queue, msg.index)
+        return death_epoch
+    end
+    dead = _wait_any_worker_deregistered(
+        alive_workers;
+        timeout_s = timeout_s,
+        poll_s = poll_s,
+    )
+    if isempty(dead)
+        throw(msg.err)
+    end
+    setdiff!(alive_workers, dead)
+    death_epoch += 1
+    dead_str = join(sort!(collect(dead)), ", ")
+    @warn "Transport error during $stage_label $item_label $(msg.index) " *
+          "(worker(s) $dead_str exited); re-queueing ($(length(alive_workers)) " *
+          "live worker(s) remaining)."
+    pushfirst!(queue, msg.index)
+    return death_epoch
+end
+
 function _resolve_worker_pool(worker_pool::Union{Nothing, AbstractWorkerPool})
-    pool = worker_pool === nothing ? WorkerPool(workers()) : worker_pool
+    owns_pool = worker_pool === nothing
+    pool = owns_pool ? CachingPool(workers()) : worker_pool
     pool_workers = workers(pool)
     @argcheck !isempty(pool_workers) "worker_pool must contain at least one worker"
     current_procs = Set{Int}(procs())
     alive = Set{Int}(w for w in pool_workers if w in current_procs)
     @argcheck !isempty(alive) "worker_pool contains no active workers"
-    return (pool, alive)
+    return (pool, alive, owns_pool)
 end
 
 function _generate_sobol_locations(
@@ -437,17 +514,25 @@ function _run_stage1_distributed!(
 )
     isempty(pending) && return nothing
     queue = copy(pending)
-    results_ch = Channel{Union{_DistStage1Ok, _DistWorkerDied, _DistNoWorkers, _DistFatal}}(
-        Inf,
-    )
+    results_ch = Channel{
+        Union{
+            _DistStage1Ok,
+            _DistWorkerDied,
+            _DistNoWorkers,
+            _DistTransportError,
+            _DistFatal,
+        }
+    }(Inf)
     in_flight = 0
+    death_epoch = 0
 
     while !isempty(queue) || in_flight > 0
         while !isempty(queue) && in_flight < length(alive_workers)
             idx = popfirst!(queue)
             loc = locations[idx]
+            epoch = death_epoch
             in_flight += 1
-            let idx = idx, loc = loc
+            let idx = idx, loc = loc, epoch = epoch
                 @async begin
                     try
                         wres = remotecall_fetch(worker_fn, pool, loc)
@@ -463,13 +548,7 @@ function _run_stage1_distributed!(
                             ),
                         )
                     catch err
-                        if _is_worker_exited(err)
-                            put!(results_ch, _DistWorkerDied(idx, _exited_worker_id(err)))
-                        elseif _is_pool_empty_error(err)
-                            put!(results_ch, _DistNoWorkers(idx))
-                        else
-                            put!(results_ch, _DistFatal(idx, err))
-                        end
+                        put!(results_ch, _classify_remote_error(idx, err, epoch))
                     end
                 end
             end
@@ -504,24 +583,20 @@ function _run_stage1_distributed!(
                 msg.elapsed_s,
             )
         elseif msg isa _DistWorkerDied
-            pushfirst!(queue, msg.index)
-            if msg.worker_id !== nothing
-                delete!(alive_workers, msg.worker_id)
-            end
-            current_procs = Set{Int}(procs())
-            filter!(w -> w in current_procs, alive_workers)
-            @warn "Worker $(something(msg.worker_id, "?")) exited during Stage 1 " *
-                  "index $(msg.index); re-queueing ($(length(alive_workers)) live " *
-                  "worker(s) remaining)."
-            if !isempty(alive_workers) && msg.worker_id !== nothing &&
-               msg.worker_id in current_procs
-                _wait_worker_deregistered(msg.worker_id)
-                refreshed_procs = Set{Int}(procs())
-                filter!(w -> w in refreshed_procs, alive_workers)
-            end
+            death_epoch += 1
+            _handle_worker_died!(queue, alive_workers, msg, "Stage 1", "index")
         elseif msg isa _DistNoWorkers
             pushfirst!(queue, msg.index)
             empty!(alive_workers)
+        elseif msg isa _DistTransportError
+            death_epoch = _handle_transport_error!(
+                queue,
+                alive_workers,
+                msg,
+                death_epoch,
+                "Stage 1",
+                "index",
+            )
         elseif msg isa _DistFatal
             throw(msg.err)
         end
@@ -621,10 +696,17 @@ function _run_stage2_distributed!(
     isempty(pending) && return best
     n_starts = length(kept_points)
     queue = copy(pending)
-    results_ch = Channel{Union{_DistStage2Ok, _DistWorkerDied, _DistNoWorkers, _DistFatal}}(
-        Inf,
-    )
+    results_ch = Channel{
+        Union{
+            _DistStage2Ok,
+            _DistWorkerDied,
+            _DistNoWorkers,
+            _DistTransportError,
+            _DistFatal,
+        }
+    }(Inf)
     in_flight = 0
+    death_epoch = 0
 
     while !isempty(queue) || in_flight > 0
         while !isempty(queue) && in_flight < length(alive_workers)
@@ -636,8 +718,9 @@ function _run_stage2_distributed!(
             else
                 _blend_point(s_k, best.location, θ, lower_bounds, upper_bounds)
             end
+            epoch = death_epoch
             in_flight += 1
-            let k = k, θ = θ, x_start = x_start
+            let k = k, θ = θ, x_start = x_start, epoch = epoch
                 @async begin
                     try
                         wres = remotecall_fetch(worker_fn, pool, x_start)
@@ -655,13 +738,7 @@ function _run_stage2_distributed!(
                             ),
                         )
                     catch err
-                        if _is_worker_exited(err)
-                            put!(results_ch, _DistWorkerDied(k, _exited_worker_id(err)))
-                        elseif _is_pool_empty_error(err)
-                            put!(results_ch, _DistNoWorkers(k))
-                        else
-                            put!(results_ch, _DistFatal(k, err))
-                        end
+                        put!(results_ch, _classify_remote_error(k, err, epoch))
                     end
                 end
             end
@@ -701,24 +778,20 @@ function _run_stage2_distributed!(
                 msg.elapsed_s,
             )
         elseif msg isa _DistWorkerDied
-            pushfirst!(queue, msg.index)
-            if msg.worker_id !== nothing
-                delete!(alive_workers, msg.worker_id)
-            end
-            current_procs = Set{Int}(procs())
-            filter!(w -> w in current_procs, alive_workers)
-            @warn "Worker $(something(msg.worker_id, "?")) exited during Stage 2 " *
-                  "start $(msg.index); re-queueing ($(length(alive_workers)) live " *
-                  "worker(s) remaining)."
-            if !isempty(alive_workers) && msg.worker_id !== nothing &&
-               msg.worker_id in current_procs
-                _wait_worker_deregistered(msg.worker_id)
-                refreshed_procs = Set{Int}(procs())
-                filter!(w -> w in refreshed_procs, alive_workers)
-            end
+            death_epoch += 1
+            _handle_worker_died!(queue, alive_workers, msg, "Stage 2", "start")
         elseif msg isa _DistNoWorkers
             pushfirst!(queue, msg.index)
             empty!(alive_workers)
+        elseif msg isa _DistTransportError
+            death_epoch = _handle_transport_error!(
+                queue,
+                alive_workers,
+                msg,
+                death_epoch,
+                "Stage 2",
+                "start",
+            )
         elseif msg isa _DistFatal
             throw(msg.err)
         end
@@ -734,20 +807,25 @@ Solve `minimization_problem` by using `local_method` within `multistart_method`.
 # Keyword arguments
 
 - `use_distributed`: when `true`, evaluate Stage 1 points and execute Stage 2 local
-  minimizations asynchronously across `Distributed` workers (with automatic re-queueing on
-  `ProcessExitedException` while surviving workers remain). Defaults to `false`.
+  minimizations asynchronously across `Distributed` workers. Work in flight on a worker
+  that dies is re-queued onto surviving workers, whether the death surfaces as a
+  `ProcessExitedException` or as a local `Base.IOError` / `EOFError` on the connection to
+  that worker. Defaults to `false`.
 
 - `use_threads`: when `true`, Stage 1 evaluations are parallelized using `Threads.@spawn`.
   Defaults to `!use_distributed`. Setting both `use_threads = true` and
   `use_distributed = true` throws an `ArgumentError`.
 
 - `worker_pool`: optional `Distributed.AbstractWorkerPool` (e.g. `WorkerPool` or
-  `CachingPool`) used when `use_distributed = true`. Defaults to `nothing`, which constructs
-  a `WorkerPool(workers())`. Passing a `worker_pool` with `use_distributed = false` throws
-  an `ArgumentError`.
+  `CachingPool`) used when `use_distributed = true`. Defaults to `nothing`, which
+  constructs a temporary `CachingPool(workers())` and clears it with `clear!` on
+  completion. Passing a `worker_pool` with `use_distributed = false` throws an
+  `ArgumentError`.
 
 - `prepend_points`: a collection of warm-start points inside the problem bounds. They are
-  evaluated in Stage 1 alongside the Sobol sequence and ranked together with them.
+  evaluated in Stage 1 alongside the Sobol sequence and ranked together with them. With
+  `TikTak(0)` (no Sobol points), every prepend point is kept for Stage 2 and `keep_ratio`
+  is ignored.
 
 - `checkpoint_file`: optional path to an append-only JSONL file. Each Stage 1 and Stage 2
   result is flushed immediately as it completes. Re-invoking with the same `checkpoint_file`
@@ -777,7 +855,9 @@ function multistart_minimization(
     (; objective, lower_bounds, upper_bounds) = minimization_problem
     dim = length(lower_bounds)
     @argcheck quasirandom_N ≥ 0
-    @argcheck initial_N ≥ 1
+    effective_initial_N =
+        (quasirandom_N == 0 && initial_N == 0) ? length(prepend_points) : initial_N
+    @argcheck effective_initial_N ≥ 1
     @argcheck(
         quasirandom_N + length(prepend_points) ≥ 1,
         "Need at least one starting point."
@@ -789,6 +869,7 @@ function multistart_minimization(
         ),
         "prepend_points outside problem bounds"
     )
+    _validate_local_method(local_method, minimization_problem)
 
     lb_vec = collect(Float64, lower_bounds)
     ub_vec = collect(Float64, upper_bounds)
@@ -800,24 +881,26 @@ function multistart_minimization(
 
     pool = nothing
     alive_workers = Set{Int}()
+    owns_pool = false
     if use_distributed
-        pool, alive_workers = _resolve_worker_pool(worker_pool)
+        pool, alive_workers, owns_pool = _resolve_worker_pool(worker_pool)
     end
 
-    writer, ckpt_state = _open_or_resume_checkpoint(
-        checkpoint_file,
-        lb_vec,
-        ub_vec,
-        quasirandom_N,
-        initial_N,
-        θ_min,
-        θ_max,
-        θ_pow,
-        prepend_vecs,
-        locations,
-    )
-
+    writer = nothing
     try
+        writer, ckpt_state = _open_or_resume_checkpoint(
+            checkpoint_file,
+            lb_vec,
+            ub_vec,
+            quasirandom_N,
+            effective_initial_N,
+            θ_min,
+            θ_max,
+            θ_pow,
+            prepend_vecs,
+            locations,
+        )
+
         # --- Stage 1: evaluate prepend_points and Sobol points together ---
         stage1_values = fill(Inf, total_stage1)
         pending_stage1 = Int[]
@@ -879,7 +962,7 @@ function multistart_minimization(
             return first(stage1_points)
         end
 
-        keep_count = min(initial_N, length(valid_stage1))
+        keep_count = min(effective_initial_N, length(valid_stage1))
         @argcheck(
             all(k -> 1 ≤ k ≤ keep_count, keys(ckpt_state.stage2)),
             "Checkpoint contains Stage 2 index exceeding valid Stage 1 count."
@@ -946,5 +1029,8 @@ function multistart_minimization(
         return best
     finally
         _close_checkpoint!(writer)
+        if owns_pool && pool isa CachingPool
+            clear!(pool)
+        end
     end
 end

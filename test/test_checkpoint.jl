@@ -413,5 +413,23 @@ end
         )
         @test r_crlf.value ≈ 0 atol = 1e-10
         @test length(readlines(ckpt_crlf)) == 16
+
+        # 14. Newline-terminated syntactically corrupt final line throws ArgumentError
+        # instead of being treated as a mid-write truncated tail.
+        ckpt_corrupt_nl_eof = joinpath(tmpdir, "corrupt_nl_eof.jsonl")
+        open(ckpt_corrupt_nl_eof, "w") do io
+            println(io, lines[1])
+            println(io, lines[2])
+            println(io, "{not valid json")
+        end
+        @test_throws ArgumentError multistart_minimization(
+            MM,
+            LM,
+            P;
+            use_threads = false,
+            prepend_points = [ws, err_pt],
+            checkpoint_file = ckpt_corrupt_nl_eof,
+        )
+        @test length(readlines(ckpt_corrupt_nl_eof)) == 3
     end
 end

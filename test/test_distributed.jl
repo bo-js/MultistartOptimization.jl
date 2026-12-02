@@ -1,6 +1,8 @@
 using MultistartOptimization
 using Test
-using Distributed: CachingPool, WorkerPool, addprocs, procs, remotecall_eval, rmprocs
+using Distributed: AbstractWorkerPool, CachingPool, Distributed, ProcessExitedException,
+    RemoteException, WorkerPool, addprocs, clear!, procs, remotecall_eval,
+    remotecall_fetch, rmprocs
 using NLopt: NLopt
 
 include("distributed_helpers.jl")
@@ -11,6 +13,38 @@ function _spawn_test_workers(n::Int)
     pids = addprocs(n; exeflags = ["--project=$proj", "--startup-file=no"])
     remotecall_eval(Main, pids, :(include($helper_file)))
     return pids
+end
+
+function _make_task_failed(ex)
+    t = @async throw(ex)
+    try
+        wait(t)
+    catch err
+        return err
+    end
+end
+
+struct _TransportFaultPool <: AbstractWorkerPool
+    inner::WorkerPool
+    victim_pid::Int
+    triggered::Threads.Atomic{Bool}
+end
+
+Distributed.workers(p::_TransportFaultPool) = Distributed.workers(p.inner)
+
+function Distributed.remotecall_fetch(f, p::_TransportFaultPool, args...; kwargs...)
+    wid = take!(p.inner)
+    if wid == p.victim_pid && !Threads.atomic_cas!(p.triggered, false, true)
+        rmprocs(wid; waitfor = 0)
+        sock = Distributed.Sockets.TCPSocket()
+        close(sock)
+        write(sock, 0x01)
+    end
+    try
+        return remotecall_fetch(f, wid, args...; kwargs...)
+    finally
+        put!(p.inner, wid)
+    end
 end
 
 @testset "Distributed execution, async Stage 2, and worker crash recovery" begin
@@ -315,6 +349,241 @@ end
             end
         finally
             rmprocs(filter(w -> w in procs(), solo_s2_pids))
+        end
+    end
+
+    # 8. Transport error classification and recovery unit tests (#1).
+    @testset "Transport error classification and handler unit tests" begin
+        io_err = Base.IOError("stream is closed or unusable", 0)
+        eof_err = EOFError()
+
+        c_io = MultistartOptimization._classify_remote_error(3, io_err, 2)
+        @test c_io isa MultistartOptimization._DistTransportError
+        @test c_io.index == 3
+        @test c_io.dispatch_epoch == 2
+
+        c_eof = MultistartOptimization._classify_remote_error(4, eof_err, 1)
+        @test c_eof isa MultistartOptimization._DistTransportError
+
+        tf_io = _make_task_failed(io_err)
+        @test tf_io isa TaskFailedException
+        @test MultistartOptimization._classify_remote_error(5, tf_io, 0) isa
+              MultistartOptimization._DistTransportError
+
+        tf_eof = _make_task_failed(eof_err)
+        @test MultistartOptimization._classify_remote_error(6, tf_eof, 0) isa
+              MultistartOptimization._DistTransportError
+
+        # RemoteException / CapturedException wrapping IOError/EOFError stay fatal.
+        rem_io = RemoteException(2, CapturedException(io_err, Any[]))
+        @test MultistartOptimization._classify_remote_error(7, rem_io, 0) isa
+              MultistartOptimization._DistFatal
+        cap_eof = CapturedException(eof_err, Any[])
+        @test MultistartOptimization._classify_remote_error(8, cap_eof, 0) isa
+              MultistartOptimization._DistFatal
+        tf_rem = _make_task_failed(rem_io)
+        @test MultistartOptimization._classify_remote_error(9, tf_rem, 0) isa
+              MultistartOptimization._DistFatal
+
+        # Worker exit, empty pool, and generic errors classify accurately.
+        c_died = MultistartOptimization._classify_remote_error(
+            10,
+            ProcessExitedException(4),
+            0,
+        )
+        @test c_died isa MultistartOptimization._DistWorkerDied
+        @test c_died.worker_id == 4
+
+        c_empty = MultistartOptimization._classify_remote_error(
+            11,
+            ErrorException("No active worker available in pool"),
+            0,
+        )
+        @test c_empty isa MultistartOptimization._DistNoWorkers
+
+        c_fatal = MultistartOptimization._classify_remote_error(
+            12,
+            ErrorException("unexpected failure"),
+            0,
+        )
+        @test c_fatal isa MultistartOptimization._DistFatal
+
+        # Handler: dead worker disappears -> removes worker, increments death_epoch,
+        # logs warning, and re-queues at front of queue.
+        q = [20, 30]
+        alive = Set([1, 999_999])
+        msg_dead = MultistartOptimization._DistTransportError(10, io_err, 0)
+        new_epoch = @test_logs(
+            (:warn, r"Transport error"),
+            MultistartOptimization._handle_transport_error!(
+                q,
+                alive,
+                msg_dead,
+                0,
+                "Stage 1",
+                "index";
+                timeout_s = 0.05,
+                poll_s = 0.01,
+            ),
+        )
+        @test new_epoch == 1
+        @test alive == Set([1])
+        @test q == [10, 20, 30]
+
+        # Handler: stale dispatch_epoch < death_epoch -> re-queues immediately without
+        # polling or changing death_epoch.
+        q_stale = [20]
+        alive_live = Set([1])
+        msg_stale = MultistartOptimization._DistTransportError(15, io_err, 0)
+        epoch_after = MultistartOptimization._handle_transport_error!(
+            q_stale,
+            alive_live,
+            msg_stale,
+            1,
+            "Stage 2",
+            "start";
+            timeout_s = 0.05,
+            poll_s = 0.01,
+        )
+        @test epoch_after == 1
+        @test alive_live == Set([1])
+        @test q_stale == [15, 20]
+
+        # Handler: no worker exited -> throws original IOError after short timeout.
+        q_fail = [20]
+        alive_only_master = Set([1])
+        msg_live = MultistartOptimization._DistTransportError(16, io_err, 0)
+        thrown = try
+            MultistartOptimization._handle_transport_error!(
+                q_fail,
+                alive_only_master,
+                msg_live,
+                0,
+                "Stage 1",
+                "index";
+                timeout_s = 0.05,
+                poll_s = 0.01,
+            )
+            nothing
+        catch err
+            err
+        end
+        @test thrown === io_err
+        @test q_fail == [20]
+    end
+
+    # 9. Real socket IOError integration test during Stage 1 recovery (#1).
+    @testset "Real socket IOError recovery onto surviving worker" begin
+        fault_pids = _spawn_test_workers(2)
+        victim = fault_pids[1]
+        survivor = fault_pids[2]
+        try
+            mktempdir() do tmpdir
+                ckpt = joinpath(tmpdir, "transport_fault.jsonl")
+                fault_pool = _TransportFaultPool(
+                    WorkerPool(fault_pids),
+                    victim,
+                    Threads.Atomic{Bool}(false),
+                )
+                P = MinimizationProblem(_dist_slow_sphere, [-2.0, -2.0], [2.0, 2.0])
+                MM = TikTak(10; keep_ratio = 0.3)
+                LM = NLopt_local_method(NLopt.LN_BOBYQA)
+
+                r = @test_logs(
+                    (:warn, r"Transport error"),
+                    match_mode = :any,
+                    multistart_minimization(
+                        MM,
+                        LM,
+                        P;
+                        use_distributed = true,
+                        worker_pool = fault_pool,
+                        checkpoint_file = ckpt,
+                    ),
+                )
+                @test fault_pool.triggered[]
+                @test r.location ≈ [0.1, 0.1] atol = 1e-5
+                @test r.value ≈ 0 atol = 1e-10
+                recs = [_jparse(l) for l in readlines(ckpt)]
+                @test count(rec -> rec["type"] == "stage1", recs) == 10
+                s2_recs = [rec for rec in recs if rec["type"] == "stage2"]
+                @test length(s2_recs) == 3
+                @test all(rec -> rec["worker"] == survivor, s2_recs)
+            end
+        finally
+            rmprocs(filter(w -> w in procs(), fault_pids))
+        end
+    end
+
+    # 10. Default CachingPool ownership, callable struct support, and no ref leak (#7).
+    @testset "Default CachingPool cleanup prevents PGRP.refs leak" begin
+        leak_pids = _spawn_test_workers(2)
+        try
+            pool_def, _, owns_def = MultistartOptimization._resolve_worker_pool(nothing)
+            @test pool_def isa CachingPool
+            @test owns_def == true
+            clear!(pool_def)
+
+            wp_user = WorkerPool(leak_pids)
+            pool_user, _, owns_user = MultistartOptimization._resolve_worker_pool(wp_user)
+            @test pool_user === wp_user
+            @test owns_user == false
+
+            GC.gc()
+            yield()
+            sleep(0.1)
+            baseline = [
+                remotecall_fetch(
+                    () -> (GC.gc(); length(Distributed.PGRP.refs)),
+                    pid,
+                ) for pid in leak_pids
+            ]
+
+            P_callable = MinimizationProblem(
+                _DistCallableSphere([0.2, -0.3]),
+                [-2.0, -2.0],
+                [2.0, 2.0],
+            )
+            MM = TikTak(10; keep_ratio = 0.3)
+            LM = NLopt_local_method(NLopt.LN_BOBYQA)
+
+            for _ in 1:2
+                r = multistart_minimization(MM, LM, P_callable; use_distributed = true)
+                @test r.location ≈ [0.2, -0.3] atol = 1e-5
+                @test r.value ≈ 0 atol = 1e-10
+            end
+
+            # Even if checkpoint validation throws, the internal CachingPool is cleared.
+            mktempdir() do tmpdir
+                bad_ckpt = joinpath(tmpdir, "bad_header.jsonl")
+                write(bad_ckpt, "not valid json\n")
+                @test_throws ArgumentError multistart_minimization(
+                    MM,
+                    LM,
+                    P_callable;
+                    use_distributed = true,
+                    checkpoint_file = bad_ckpt,
+                )
+            end
+
+            deadline = time() + 2.0
+            counts = Int[]
+            while true
+                GC.gc()
+                counts = [
+                    remotecall_fetch(
+                        () -> (GC.gc(); length(Distributed.PGRP.refs)),
+                        pid,
+                    ) for pid in leak_pids
+                ]
+                if all(counts .<= baseline) || time() >= deadline
+                    break
+                end
+                sleep(0.05)
+            end
+            @test all(counts .<= baseline)
+        finally
+            rmprocs(filter(w -> w in procs(), leak_pids))
         end
     end
 end

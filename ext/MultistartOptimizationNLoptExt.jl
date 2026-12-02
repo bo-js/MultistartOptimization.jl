@@ -6,8 +6,8 @@ module MultistartOptimizationNLoptExt
 
 import NLopt
 
-import MultistartOptimization: local_minimization, MinimizationProblem,
-    MultistartOptimization, NLopt_local_method
+import MultistartOptimization: _validate_local_method, local_minimization,
+    MinimizationProblem, MultistartOptimization, NLopt_local_method
 
 using ArgCheck: @argcheck
 using DocStringExtensions: SIGNATURES
@@ -73,6 +73,22 @@ function NLopt_local_method(
     )
 end
 
+function _validate_local_method(
+    local_method::NLoptLocalMethod,
+    minimization_problem::MinimizationProblem,
+)
+    (; initial_step) = local_method
+    if initial_step isa AbstractVector
+        dim = length(minimization_problem.lower_bounds)
+        @argcheck(
+            length(initial_step) == dim,
+            "initial_step length ($(length(initial_step))) must match problem " *
+            "dimension ($dim)"
+        )
+    end
+    return nothing
+end
+
 """
 $(SIGNATURES)
 
@@ -96,6 +112,13 @@ function local_minimization(
         ret_success,
     ) = local_method
     (; objective, lower_bounds, upper_bounds) = minimization_problem
+    if initial_step isa AbstractVector
+        @argcheck(
+            length(initial_step) == length(x),
+            "initial_step length ($(length(initial_step))) must match x length " *
+            "($(length(x)))"
+        )
+    end
     opt = NLopt.Opt(algorithm, length(x))
     opt.lower_bounds = lower_bounds
     opt.upper_bounds = upper_bounds

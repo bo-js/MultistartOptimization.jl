@@ -67,6 +67,96 @@ using NLopt: NLopt
     )
     @test r.value ≈ 0 atol = 1e-10
     @test r.location ≈ [0.0, 0.0] atol = 1e-5
+
+    # TikTak(0) prepend-only mode: empty prepend_points rejected, non-empty runs Stage 2
+    # on all prepend points and roundtrips through checkpointing.
+    @test_throws ArgumentError multistart_minimization(
+        TikTak(0),
+        LM,
+        P;
+        use_threads = false,
+    )
+    starts_t0 = Vector{Vector{Float64}}()
+    function track_t0(prob, x)
+        push!(starts_t0, copy(x))
+        return local_minimization(LM, prob, x)
+    end
+    r_t0 = multistart_minimization(
+        TikTak(0),
+        track_t0,
+        P;
+        use_threads = false,
+        prepend_points = [[0.4, -0.4], [-0.2, 0.3]],
+    )
+    @test length(starts_t0) == 2
+    @test r_t0.value ≈ 0 atol = 1e-10
+    @test r_t0.location ≈ [0.0, 0.0] atol = 1e-5
+
+    mktempdir() do tmpdir
+        ckpt_t0 = joinpath(tmpdir, "tiktak0.jsonl")
+        r_t0_ckpt = multistart_minimization(
+            TikTak(0),
+            LM,
+            P;
+            use_threads = false,
+            prepend_points = [[0.4, -0.4], [-0.2, 0.3]],
+            checkpoint_file = ckpt_t0,
+        )
+        @test r_t0_ckpt.value ≈ 0 atol = 1e-10
+        raw_t0 = readlines(ckpt_t0)
+        @test length(raw_t0) == 1 + 2 + 2
+
+        # Resuming completed TikTak(0) checkpoint performs 0 evaluations.
+        obj_calls_t0 = Ref(0)
+        local_calls_t0 = Ref(0)
+        obj_at_s2_entry = Ref(-1)
+        P_count_t0 = MinimizationProblem(
+            x -> (obj_calls_t0[] += 1; sum(abs2, x)),
+            [-1.0, -1.0],
+            [1.0, 1.0],
+        )
+        function count_lm_t0(prob, x)
+            local_calls_t0[] += 1
+            if obj_at_s2_entry[] == -1
+                obj_at_s2_entry[] = obj_calls_t0[]
+            end
+            return local_minimization(LM, prob, x)
+        end
+        r_t0_done = multistart_minimization(
+            TikTak(0),
+            count_lm_t0,
+            P_count_t0;
+            use_threads = false,
+            prepend_points = [[0.4, -0.4], [-0.2, 0.3]],
+            checkpoint_file = ckpt_t0,
+        )
+        @test obj_calls_t0[] == 0
+        @test local_calls_t0[] == 0
+        @test r_t0_done.value == r_t0_ckpt.value
+
+        # Resuming partial Stage 2 TikTak(0) checkpoint runs only the remaining 1 start.
+        ckpt_t0_partial = joinpath(tmpdir, "tiktak0_partial.jsonl")
+        open(ckpt_t0_partial, "w") do io
+            for line in raw_t0[1:4]
+                println(io, line)
+            end
+        end
+        obj_calls_t0[] = 0
+        local_calls_t0[] = 0
+        obj_at_s2_entry[] = -1
+        r_t0_resumed = multistart_minimization(
+            TikTak(0),
+            count_lm_t0,
+            P_count_t0;
+            use_threads = false,
+            prepend_points = [[0.4, -0.4], [-0.2, 0.3]],
+            checkpoint_file = ckpt_t0_partial,
+        )
+        @test obj_at_s2_entry[] == 0
+        @test local_calls_t0[] == 1
+        @test r_t0_resumed.value ≈ 0 atol = 1e-10
+        @test length(readlines(ckpt_t0_partial)) == 5
+    end
 end
 
 @testset "NLopt_local_method ftol_rel and initial_step" begin
@@ -128,6 +218,30 @@ end
             ftol_rel = bad_ftol,
         )
     end
+
+    # Fail-fast dimension check on vector initial_step in multistart_minimization and
+    # direct local_minimization (0 objective evaluations, no checkpoint file created).
+    eval_count = Ref(0)
+    P_count = MinimizationProblem(
+        x -> (eval_count[] += 1; sum(abs2, x .- 0.25)),
+        [-2.0, -2.0, -2.0],
+        [2.0, 2.0, 2.0],
+    )
+    lm_bad_dim = NLopt_local_method(NLopt.LN_BOBYQA; initial_step = [0.1, 0.2])
+    mktempdir() do tmpdir
+        ckpt_bad_dim = joinpath(tmpdir, "should_not_exist.jsonl")
+        @test_throws ArgumentError multistart_minimization(
+            MM,
+            lm_bad_dim,
+            P_count;
+            use_threads = false,
+            checkpoint_file = ckpt_bad_dim,
+        )
+        @test eval_count[] == 0
+        @test !isfile(ckpt_bad_dim)
+    end
+    @test_throws ArgumentError local_minimization(lm_bad_dim, P_count, [0.5, 0.5, 0.5])
+    @test eval_count[] == 0
 end
 
 @testset "Warm-start prepend_points ranked jointly in Stage 1" begin
