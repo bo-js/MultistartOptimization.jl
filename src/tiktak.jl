@@ -311,6 +311,12 @@ function _handle_transport_error!(
     poll_s::Float64 = 0.02,
 )::Int
     if msg.dispatch_epoch < death_epoch
+        current_procs = Set{Int}(procs())
+        n_before = length(alive_workers)
+        filter!(w -> w in current_procs, alive_workers)
+        if length(alive_workers) < n_before
+            death_epoch += 1
+        end
         pushfirst!(queue, msg.index)
         return death_epoch
     end

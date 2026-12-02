@@ -449,6 +449,25 @@ end
         @test alive_live == Set([1])
         @test q_stale == [15, 20]
 
+        # Handler: stale dispatch_epoch < death_epoch with an additional deregistered
+        # worker -> prunes dead worker, increments death_epoch, and re-queues without
+        # polling.
+        q_stale_dead = [20]
+        alive_stale_dead = Set([1, 999_999])
+        epoch_stale_dead = MultistartOptimization._handle_transport_error!(
+            q_stale_dead,
+            alive_stale_dead,
+            msg_stale,
+            1,
+            "Stage 2",
+            "start";
+            timeout_s = 0.05,
+            poll_s = 0.01,
+        )
+        @test epoch_stale_dead == 2
+        @test alive_stale_dead == Set([1])
+        @test q_stale_dead == [15, 20]
+
         # Handler: no worker exited -> throws original IOError after short timeout.
         q_fail = [20]
         alive_only_master = Set([1])
