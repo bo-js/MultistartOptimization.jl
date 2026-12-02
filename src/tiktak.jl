@@ -585,8 +585,8 @@ function _run_stage2_serial(
         end
         loc_res = wres.result
         if loc_res !== nothing && loc_res.value < Inf
-            has_local_minimum = true
             if loc_res.value < best.value
+                has_local_minimum = true
                 best = loc_res
             end
         end
@@ -684,8 +684,8 @@ function _run_stage2_distributed!(
             end
             loc_res = msg.result
             if loc_res !== nothing && loc_res.value < Inf
-                has_local_minimum = true
                 if loc_res.value < best.value
+                    has_local_minimum = true
                     best = loc_res
                 end
             end
@@ -892,8 +892,8 @@ function multistart_minimization(
         for k in sort!(collect(keys(ckpt_state.stage2)))
             reconstructed = _reconstruct_stage2_result(ckpt_state.stage2[k])
             if reconstructed !== nothing && reconstructed.value < Inf
-                has_local_minimum = true
                 if reconstructed.value < best.value
+                    has_local_minimum = true
                     best = reconstructed
                 end
             end
