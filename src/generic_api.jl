@@ -58,6 +58,15 @@ function local_minimization(local_method, minimization_problem::MinimizationProb
 end
 
 """
+Internal validation hook called at the start of `multistart_minimization` so local
+methods can fail fast on problem-dependent configuration errors (e.g. dimension
+mismatches) before Stage 1 begins.
+"""
+function _validate_local_method(local_method, minimization_problem::MinimizationProblem)
+    return nothing
+end
+
+"""
 `$(FUNCTIONNAME)(multistart_method, local_method, minimization_problem)`
 
 Multistart minimization using the given multistart and local methods.

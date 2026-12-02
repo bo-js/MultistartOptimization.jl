@@ -5,6 +5,8 @@ version = "0.3.1"
 
 [deps]
 ArgCheck = "dce04be8-c92d-5529-be00-80e4d2c0e197"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+Distributed = "8ba89e20-285c-5b6f-9357-94700520ee1b"
 DocStringExtensions = "ffbed154-4ef7-542d-bbb7-c09d3a79fcae"
 Sobol = "ed01d8cd-4d21-5b2a-85b4-cc3bdc58bad4"
 
@@ -16,6 +18,8 @@ MultistartOptimizationNLoptExt = "NLopt"
 
 [compat]
 ArgCheck = "1, 2"
+Dates = "1"
+Distributed = "1"
 DocStringExtensions = "0.8, 0.9"
 NLopt = "0.5, 0.6, 1"
 Sobol = "1.3"

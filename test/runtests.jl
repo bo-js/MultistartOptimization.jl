@@ -92,6 +92,10 @@ end
     @test_throws ArgumentError multistart_minimization(MM, LM, P; use_threads = false, prepend_points = [lb .- 2])
 end
 
+include("test_tiktak_extensions.jl")
+include("test_checkpoint.jl")
+include("test_distributed.jl")
+
 ####
 #### automated QA
 ####
@@ -100,4 +104,4 @@ import Aqua
 Aqua.test_all(MultistartOptimization; stale_deps = false)
 Aqua.test_stale_deps(MultistartOptimization, ignore = [:NLopt]) # conditional
 import JET
-JET.report_package("MultistartOptimization"; target_modules = [MultistartOptimization])
+JET.test_package(MultistartOptimization; target_modules = (MultistartOptimization,))
