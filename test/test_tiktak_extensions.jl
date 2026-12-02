@@ -216,6 +216,33 @@ end
     θ4 = MultistartOptimization._weight_parameter(MM, 4)
     @test starts_seen[3] ≈ (1 - θ3) .* kept[3].location
     @test starts_seen[4] ≈ (1 - θ4) .* kept[4].location
+
+    # Exact-tie warm start: Stage 1 best already attains 0.0, so start 1 does not
+    # strictly improve on Stage 1, yet blending must still activate for starts 2..4.
+    kept_ws = MultistartOptimization._keep_lowest(
+        vcat([(location = [0.0, 0.0], value = 0.0)], s1),
+        4,
+    )
+    starts_seen_tie = Vector{Vector{Float64}}()
+    function tie_local(prob, x)
+        push!(starts_seen_tie, copy(x))
+        return (location = [0.0, 0.0], value = 0.0)
+    end
+    res_tie = multistart_minimization(
+        MM,
+        tie_local,
+        P;
+        use_threads = false,
+        prepend_points = [[0.0, 0.0]],
+    )
+    @test res_tie.location == [0.0, 0.0]
+    @test res_tie.value == 0.0
+    @test length(starts_seen_tie) == 4
+    @test starts_seen_tie[1] == [0.0, 0.0]
+    for k in 2:4
+        θk = MultistartOptimization._weight_parameter(MM, k)
+        @test starts_seen_tie[k] ≈ (1 - θk) .* kept_ws[k].location
+    end
 end
 
 @testset "Tweak 2: filter out Inf Stage 1 points before Stage 2" begin
